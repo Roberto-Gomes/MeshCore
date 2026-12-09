@@ -69,6 +69,37 @@
 
 #define ALERT_ACK_EXPIRY_MILLIS         8000   // wait 8 secs for ACKs to alert messages
 
+#ifdef SENSOR_SLEEP_SECS
+  #if !defined(ESP32)
+    #error "SENSOR_SLEEP_SECS (sleepy sensor) is only implemented for ESP32"
+  #endif
+  #ifndef SENSOR_SLEEP_RX_WINDOW_MILLIS
+    #define SENSOR_SLEEP_RX_WINDOW_MILLIS  2000   // listen this long after the last TX (eg. subscription renewal)
+  #endif
+  #ifndef SENSOR_SLEEP_FORCE_EVERY
+    #define SENSOR_SLEEP_FORCE_EVERY  10   // push to subscribers every N wake cycles even if unchanged (0 = never)
+  #endif
+  #ifndef SENSOR_SLEEP_MAX_CLIENTS
+    #define SENSOR_SLEEP_MAX_CLIENTS  8    // ACL entries whose volatile state is kept across deep sleep
+  #endif
+
+  #define SLEEP_STATE_MAGIC  0x534C5031   // "SLP1"
+
+  struct SleepClientState {
+    uint8_t  pub_key[PUB_KEY_SIZE];
+    uint32_t last_timestamp;
+    uint8_t  out_path_len;
+    uint8_t  out_path[MAX_PATH_SIZE];
+    decltype(ClientInfo::extra) extra;   // subscription (push_tag, scope, min_deltas, prev_telem)
+  };
+
+  // RTC slow memory: survives deep sleep, cleared on power-on
+  RTC_DATA_ATTR static uint32_t sleep_state_magic;
+  RTC_DATA_ATTR static uint32_t sleep_cycles;
+  RTC_DATA_ATTR static uint8_t  sleep_num_clients;
+  RTC_DATA_ATTR static SleepClientState sleep_clients[SENSOR_SLEEP_MAX_CLIENTS];
+#endif
+
 static File openAppend(FILESYSTEM* _fs, const char* fname) {
   #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
     return _fs->open(fname, FILE_O_WRITE);
@@ -101,7 +132,7 @@ static float findTelemValue(const uint8_t* buf, uint8_t size, uint8_t channel, u
 
 /* ------------------ end Cayenne LPP helpers ----------------------*/
 
-bool SensorMesh::telemHasChanged(ClientInfo* c) {
+bool SensorMesh::telemHasChanged(ClientInfo* c, bool force) {
   auto buf = telemetry.getBuffer();
   uint8_t size = telemetry.getSize();
   uint8_t i = 0;
@@ -120,6 +151,7 @@ bool SensorMesh::telemHasChanged(ClientInfo* c) {
 
     i += 2 + sz;  // skip
   }
+  if (force) changed = true;
   if (changed) {
     // take snapshot of all _monitored_ telem values, for next cycle
     i = 0;
@@ -794,6 +826,11 @@ SensorMesh::SensorMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::Millise
   set_radio_at = revert_radio_at = 0;
   recv_pkt_region = NULL;
   region_load_active = false;
+#ifdef SENSOR_SLEEP_SECS
+  sensor_read_done = false;
+  force_push = false;
+  sleep_busy_until = 0;
+#endif
 
   // defaults
   _prefs.airtime_factor = 1.0;
@@ -1046,7 +1083,11 @@ void SensorMesh::loop() {
       RegionEntry* r = region_map.findById(c->extra.sensor.scope_region_id);
       if (r == NULL) continue;   // unknown region scope
       if (curr > c->extra.sensor.expiry_timestamp) continue;  // subscription now expired
+#ifdef SENSOR_SLEEP_SECS
+      if (telemHasChanged(c, force_push)) {
+#else
       if (telemHasChanged(c)) {
+#endif
         TransportKey scope;
         if (region_map.getTransportKeysFor(*r, &scope, 1) > 0) {
           uint8_t tlen = telemetry.getSize();
@@ -1070,6 +1111,11 @@ void SensorMesh::loop() {
     onSensorDataRead();
 
     last_read_time = curr;
+#ifdef SENSOR_SLEEP_SECS
+    sensor_read_done = true;
+    force_push = false;
+    sleep_busy_until = futureMillis(SENSOR_SLEEP_RX_WINDOW_MILLIS);
+#endif
   }
 
   // check the alert send queue
@@ -1114,3 +1160,52 @@ void SensorMesh::loop() {
     dirty_contacts_expiry = 0;
   }
 }
+
+#ifdef SENSOR_SLEEP_SECS
+void SensorMesh::restoreSleepState() {
+  if (sleep_state_magic != SLEEP_STATE_MAGIC) return;   // nothing saved (eg. first sleep after power-on)
+
+  for (int k = 0; k < sleep_num_clients && k < SENSOR_SLEEP_MAX_CLIENTS; k++) {
+    const SleepClientState& s = sleep_clients[k];
+    ClientInfo* c = acl.getClient(s.pub_key, PUB_KEY_SIZE);
+    if (c == NULL) continue;   // removed from ACL meanwhile
+    c->last_timestamp = s.last_timestamp;
+    c->out_path_len = s.out_path_len;
+    memcpy(c->out_path, s.out_path, sizeof(c->out_path));
+    memcpy(&c->extra, &s.extra, sizeof(c->extra));
+  }
+  force_push = SENSOR_SLEEP_FORCE_EVERY > 0 && (sleep_cycles % SENSOR_SLEEP_FORCE_EVERY) == 0;
+  MESH_DEBUG_PRINTLN("Sleep: woke, cycle %u, %d clients restored, force_push=%d", sleep_cycles, (int)sleep_num_clients, (int)force_push);
+}
+
+bool SensorMesh::sleepCycleDone() {
+  if (!sensor_read_done) return false;
+  if (isSending() || _mgr->getOutboundTotal() > 0) {
+    sleep_busy_until = futureMillis(SENSOR_SLEEP_RX_WINDOW_MILLIS);   // RX window counts from the last TX
+    return false;
+  }
+  if (num_alert_tasks > 0) return false;   // still waiting for alert ACKs (bounded by caller's max awake time)
+  return millisHasNowPassed(sleep_busy_until);
+}
+
+void SensorMesh::saveSleepState() {
+  if (dirty_contacts_expiry) {   // pending lazy ACL write: do it now, RAM is about to be lost
+    acl.save(_fs);
+    dirty_contacts_expiry = 0;
+  }
+  int n = 0;
+  for (int i = 0; i < acl.getNumClients() && n < SENSOR_SLEEP_MAX_CLIENTS; i++) {
+    auto c = acl.getClientByIdx(i);
+    if (c->permissions == 0) continue;   // deleted entry
+    SleepClientState& s = sleep_clients[n++];
+    memcpy(s.pub_key, c->id.pub_key, PUB_KEY_SIZE);
+    s.last_timestamp = c->last_timestamp;
+    s.out_path_len = c->out_path_len;
+    memcpy(s.out_path, c->out_path, sizeof(s.out_path));
+    memcpy(&s.extra, &c->extra, sizeof(s.extra));
+  }
+  sleep_num_clients = n;
+  sleep_cycles++;
+  sleep_state_magic = SLEEP_STATE_MAGIC;
+}
+#endif

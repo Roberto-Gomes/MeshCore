@@ -87,6 +87,15 @@ public:
   void sendFloodScoped(const TransportKey& scope, mesh::Packet* pkt, uint32_t delay_millis, uint8_t path_hash_size);
   void sendFloodReply(mesh::Packet* packet, unsigned long delay_millis, uint8_t path_hash_size);
 
+#ifdef SENSOR_SLEEP_SECS
+  // Sleepy sensor: the node deep-sleeps between telemetry reads. RAM is lost in deep sleep,
+  // so the per-client state that is not in /s_contacts (subscriptions, out_path, replay
+  // timestamps) is kept in RTC memory across sleep cycles.
+  void restoreSleepState();   // call after begin(), only when woken from deep sleep
+  bool sleepCycleDone();      // telemetry read, nothing left to send, RX window over
+  void saveSleepState();      // call right before entering deep sleep
+#endif
+
 protected:
   // current telemetry data queries
   float getVoltage(uint8_t channel) { return getTelemValue(channel, LPP_VOLTAGE); }
@@ -163,8 +172,13 @@ private:
   uint8_t pending_sf;
   uint8_t pending_cr;
   bool region_load_active;
+#ifdef SENSOR_SLEEP_SECS
+  bool sensor_read_done;            // telemetry read (and pushed) at least once since boot
+  bool force_push;                  // push to subscribers on this cycle even if values did not change
+  unsigned long sleep_busy_until;   // RX window: stay awake until this time after the last TX
+#endif
 
-  bool telemHasChanged(ClientInfo* c);
+  bool telemHasChanged(ClientInfo* c, bool force = false);
   uint8_t handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp, const uint8_t* data, bool is_flood);
   uint8_t handleRequest(ClientInfo* from, uint32_t sender_timestamp, uint8_t req_type, uint8_t* payload, size_t payload_len);
   mesh::Packet* createSelfAdvert();

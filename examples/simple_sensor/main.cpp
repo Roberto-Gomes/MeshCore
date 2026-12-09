@@ -52,8 +52,23 @@ void halt() {
 
 static char command[160];
 
+#ifdef SENSOR_SLEEP_SECS
+  // Sleepy sensor: with 'powersaving on', the node deep-sleeps SENSOR_SLEEP_SECS between telemetry reads.
+  #ifndef SENSOR_SLEEP_FIRST_SECS
+    #define SENSOR_SLEEP_FIRST_SECS  120   // after power-on, stay awake this long (login, subscribe, CLI)
+  #endif
+  #ifndef SENSOR_SLEEP_MAX_AWAKE_SECS
+    #define SENSOR_SLEEP_MAX_AWAKE_SECS  20   // upper bound on one wake cycle (eg. alerts waiting for ACKs)
+  #endif
+  static bool woke_from_sleep = false;
+#endif
+
 void setup() {
   Serial.begin(115200);
+#ifdef SENSOR_SLEEP_SECS
+  woke_from_sleep = (esp_reset_reason() == ESP_RST_DEEPSLEEP);
+  if (!woke_from_sleep)
+#endif
   delay(1000);
 
   board.begin();
@@ -64,9 +79,14 @@ void setup() {
 
 #ifdef DISPLAY_CLASS
   if (display.begin()) {
-    display.startFrame();
-    display.print("Please wait...");
-    display.endFrame();
+#ifdef SENSOR_SLEEP_SECS
+    if (!woke_from_sleep)
+#endif
+    {
+      display.startFrame();
+      display.print("Please wait...");
+      display.endFrame();
+    }
   }
 #endif
 
@@ -109,13 +129,22 @@ void setup() {
   sensors.begin();
 
   the_mesh.begin(fs);
+#ifdef SENSOR_SLEEP_SECS
+  if (woke_from_sleep) the_mesh.restoreSleepState();
+#endif
 
 #ifdef DISPLAY_CLASS
   ui_task.begin(the_mesh.getNodePrefs(), FIRMWARE_BUILD_DATE, FIRMWARE_VERSION);
+#ifdef SENSOR_SLEEP_SECS
+  if (woke_from_sleep) display.turnOff();   // no splash screen on each wake (button still turns it on)
+#endif
 #endif
 
   // send out initial zero hop Advertisement to the mesh
 #if ENABLE_ADVERT_ON_BOOT == 1
+#ifdef SENSOR_SLEEP_SECS
+  if (!woke_from_sleep)   // not on every wake cycle
+#endif
   the_mesh.sendSelfAdvertisement(16000, false);
 #endif
 }
@@ -163,5 +192,16 @@ void loop() {
   rtc_clock.tick();
 #ifdef HAS_EXTERNAL_WATCHDOG
   external_watchdog.loop();
+#endif
+
+#ifdef SENSOR_SLEEP_SECS
+  if (the_mesh.getNodePrefs()->powersaving_enabled && command[0] == 0) {   // not while typing a serial command
+    unsigned long first = woke_from_sleep ? 0 : SENSOR_SLEEP_FIRST_SECS * 1000UL;
+    unsigned long now = millis();
+    if (now >= first && (the_mesh.sleepCycleDone() || now >= first + SENSOR_SLEEP_MAX_AWAKE_SECS * 1000UL)) {
+      the_mesh.saveSleepState();
+      board.enterDeepSleep(SENSOR_SLEEP_SECS);   // does not return: next wake starts again at setup()
+    }
+  }
 #endif
 }
