@@ -80,7 +80,8 @@ void setup() {
 #ifdef DISPLAY_CLASS
   if (display.begin()) {
 #ifdef SENSOR_SLEEP_SECS
-    if (!woke_from_sleep)
+    if (woke_from_sleep) display.turnOff();   // begin() turns the panel on: don't flash it on each wake
+    else
 #endif
     {
       display.startFrame();
